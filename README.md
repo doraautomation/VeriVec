@@ -1,8 +1,8 @@
-# VeriVec
+# VeriVec: High-Performance Verifiable Multimodal Vector Data Management
 
 Research prototype of **VeriVec**, a system for verifiable, multi-party admission of
 image–text records into a shared multimodal vector store. Everything is in one file,
-`verivec_fixed.py`. It runs on a laptop (CPU), on AWS, and on an HPC cluster (MPI).
+`verivec.py`. It runs on a laptop (CPU), on AWS, and on an HPC cluster (MPI).
 
 Each submitted batch goes through:
 
@@ -29,17 +29,16 @@ Python 3.10 or newer.
 pip install numpy cryptography pillow          # synthetic data only
 pip install torch open_clip_torch              # MS-COCO with CLIP ViT-B/32
 pip install mpi4py                             # MPI backend (needs OpenMPI or MPICH)
-pip install pandas                             # only for table2_report.py
 ```
 
 ## 2. Quick start
 
 ```bash
 # Synthetic data, one process, network simulated (seconds)
-python verivec_fixed.py --dataset synthetic
+python verivec.py --dataset synthetic
 
 # Real message passing between threads, no MPI needed
-python verivec_fixed.py --backend threads --ranks 8 --fake-nodes 2
+python verivec.py --backend threads --ranks 8 --fake-nodes 2
 ```
 
 ## 3. Data: MS-COCO 2014
@@ -61,7 +60,7 @@ Encode once and reuse the embeddings in every run (encoding time is not counted,
 because embeddings are prepared before submission, as for any vector store):
 
 ```bash
-python verivec_fixed.py prepare $COCO --emb-cache emb_cache
+python verivec.py prepare $COCO --emb-cache emb_cache
 # then add  --emb-cache emb_cache  to every run
 ```
 
@@ -75,10 +74,10 @@ object categories; a mismatched pair takes the caption of an image that shares n
 ```bash
 # OpenMPI (e.g., 6 machines x 20 ranks = 120 ranks)
 mpirun -np 120 --hostfile hosts --map-by ppr:20:node \
-    python verivec_fixed.py --backend mpi --contributors 6 $COCO --emb-cache emb_cache ...
+    python verivec.py --backend mpi --contributors 6 $COCO --emb-cache emb_cache ...
 
 # Slurm
-srun python verivec_fixed.py --backend mpi --contributors 6 $COCO --emb-cache emb_cache ...
+srun python verivec.py --backend mpi --contributors 6 $COCO --emb-cache emb_cache ...
 ```
 
 Rank 0 is the shared storage process (and the experiment driver, which takes no part in
@@ -92,23 +91,23 @@ validators from every machine.
 | Rule | What it uses |
 |---|---|
 | `verivec` (default) | similarity + partner rank: VeriVec's graded admission |
-| `clipscore` | similarity only, two thresholds calibrated on the anchors (the "Similarity" baseline) |
+| `clipscore` | similarity only, two thresholds calibrated on the anchors (the similarity-only baseline) |
 | `clipscore-fixed` | similarity only, one fixed threshold, as used for web-scale datasets |
 
 All rules use exact integer arithmetic on the committed int8 embeddings. Thresholds are
 chosen by a deterministic grid search that maximizes macro-F1 on the calibration
 anchors, so every validator recomputes the same values.
 
-## 6. Reproducing the paper's experiments
+## 6. Reproducing the experiments
 
-| Paper | Command |
+| Experiment | Command |
 |---|---|
-| Table I, detection of falsified embeddings | `python verivec_fixed.py detect-curve --batch 5000 --ks 459 --bad 5 25 50 100` |
-| Table II, admission quality | `ablation` subcommand, see Section 7 |
-| Figure 2, validator and agreement cost | main run; for the baselines add `--protocol pbft` or `--protocol hotstuff` with the same node count and committees |
-| Figure 3, fault tolerance | main run with `--crash-frac 0.33` / `0.49` or `--wrong-frac 0.33` / `0.49` |
-| Figures 5 and 6, end-to-end with Qdrant, Weaviate, Milvus | `export` subcommand writes the run's embeddings (`image.fbin`, `text.fbin`, `both.fbin`) for the database baselines |
-| Choosing the tolerance `eta` | `python verivec_fixed.py measure-eta --coco-images train2014 --coco-captions annotations/captions_train2014.json --n 2000` |
+| Detection of falsified embeddings | `python verivec.py detect-curve --batch 5000 --ks 459 --bad 5 25 50 100` |
+| Admission quality | `ablation` subcommand, see Section 7 |
+| Validator and agreement cost | main run; for the baselines add `--protocol pbft` or `--protocol hotstuff` with the same node count and committees |
+| Fault tolerance | main run with `--crash-frac 0.33` / `0.49` or `--wrong-frac 0.33` / `0.49` |
+| End-to-end with Qdrant, Weaviate, Milvus | `export` subcommand writes the run's embeddings (`image.fbin`, `text.fbin`, `both.fbin`) for the database baselines |
+| Choosing the tolerance `eta` | `python verivec.py measure-eta --coco-images train2014 --coco-captions annotations/captions_train2014.json --n 2000` |
 
 Useful options of the main run:
 
@@ -121,41 +120,32 @@ Useful options of the main run:
 | `--ban-on-fail` | suspend a contributor after its first Fail certificate |
 | `--falsify-batches`, `--falsify-rate`, `--falsify-mode random` | replace embeddings with random vectors to test detection |
 
-Run `python verivec_fixed.py --help` for every option.
+Run `python verivec.py --help` for every option.
 
-## 7. Table II (admission quality) and the borrowed-caption check
+## 7. Admission quality and the borrowed-caption check
 
 The `ablation` subcommand grades the same records with each rule, without the agreement
-step, so it runs on one GPU (e.g., a free Colab T4):
+step, so it runs on one GPU:
 
 ```bash
-python verivec_fixed.py ablation $COCO --emb-cache emb_cache --device cuda \
+python verivec.py ablation $COCO --emb-cache emb_cache --device cuda \
     --records 50000 --gallery 5000 --anchors 500 --seed 0 --rhos 0.2 0.4 0.6 \
-    --rules clipscore-fixed clipscore verivec --ablation-out table2.csv | tee table2.log
+    --rules clipscore-fixed clipscore verivec --ablation-out admission.csv | tee admission.log
 ```
 
 - `--rhos` are the noise levels; half of the noisy pairs are partial, half mismatched.
 - The log prints the calibrated thresholds of every rule and per-class
   precision / recall / F1. The CSV also holds the confusion counts
-  (`n_<true>_as_<predicted>`) for the confusion-matrix figure.
+  (`n_<true>_as_<predicted>`), from which a confusion matrix can be drawn.
 
 **Borrowed-caption check.** About 8% of borrowed (wrong) captions normally come from
 gallery or anchor images. `--donors-records-only` draws them only from record images:
 
 ```bash
-python verivec_fixed.py ablation $COCO --emb-cache emb_cache --device cuda \
+python verivec.py ablation $COCO --emb-cache emb_cache --device cuda \
     --records 50000 --gallery 5000 --anchors 500 --seed 0 --rhos 0.2 0.4 0.6 \
-    --donors-records-only --rules clipscore verivec --ablation-out table2_noref.csv
+    --donors-records-only --rules clipscore verivec --ablation-out admission_noref.csv
 ```
-
-**Turn the results into LaTeX:**
-
-```bash
-python table2_report.py table2.csv table2_noref.csv table2.log > table2_report.txt
-```
-
-`table2_report.txt` holds the Table II rows ready to paste and the numbers for the
-text. On Colab, `table2_colab_cell.py` runs all three steps in one cell.
 
 ## 8. Outputs
 
