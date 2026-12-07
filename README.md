@@ -159,8 +159,7 @@ python verivec.py ablation $COCO --emb-cache emb_cache --device cuda \
 - Grading is exact on any hardware: similarities are float32 products of int8 vectors
   whose partial sums stay below 2^24, so every validator gets identical scores.
 - Re-encoding the sample is not guaranteed to be bit-identical across different GPUs or
-  software stacks. In our testbed (identical T4 GPUs, same software stack) the lowest
-  honest cosine was 0.996, against the tolerance 0.99.
+  software stacks. In our testbed, the lowest honest cosine was 0.996, against the tolerance 0.99.
 - The threshold key for the sampling seed is created by a trusted dealer at the start of
   each epoch; a distributed key generation protocol can replace it.
 - Admission quality depends on how well the gallery and the calibration anchors
