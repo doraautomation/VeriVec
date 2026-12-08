@@ -789,6 +789,7 @@ class ClipEncoder:
             with timer(key + ".decode"):
                 if parallel:
                     items = [f.result() for f in futs[s:s + self.batch_size]]
+                    futs[s:s + self.batch_size] = [None] * len(items)
                 else:
                     items = [self._decode_one(b) for b in chunk]
                 if self.backend == "open_clip":
