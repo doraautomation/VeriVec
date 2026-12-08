@@ -616,6 +616,7 @@ class SharedStorage:
     published: dict = field(default_factory=dict)
     banned: set = field(default_factory=set)
     ban_on_fail: bool = False
+    commitments: dict = field(default_factory=dict)
 
     def release(self, key):
         sb = self.staging.get(key)
@@ -645,6 +646,14 @@ class SharedStorage:
     def fetch_raw(self, key, idx):
         sb = self.staging[key]
         return pmap(load_raw_image, [sb.images[i] for i in idx]), [sb.texts[i] for i in idx]
+
+    def head_info(self, key):
+        C = self.staging[key].commitment
+        hist = self.history.get((C.c, C.b), [])
+        if not hist:
+            return None, None
+        last = hist[-1]
+        return self.commitments.get(last["hC"]), self.certificates.get(last["hC"])
 
 
 # Encoders
@@ -1450,6 +1459,9 @@ class TorchGrader:
             STI = T @ GI.T
             r = torch.maximum(1 + (SIT > s[:, None]).sum(1), 1 + (STI > s[:, None]).sum(1))
             self._sync()
+        if SETTINGS.get("feature") == "none":
+            return (torch.round(s).to(torch.int64).cpu().numpy(), r.to(torch.int64).cpu().numpy(),
+                    np.zeros(len(qI), dtype=np.int64))
         with timer(f"{prefix}/neighbor_search"):
             SI = I @ GI.T
             ST = T @ GT.T
@@ -1635,6 +1647,8 @@ def features(qI, qT, gI, gT, K, timer=_NULL, prefix="grade", exact=True):
             S_IT = qI @ gT.T
             S_TI = qT @ gI.T
             r = np.maximum(1 + (S_IT > s[:, None]).sum(1), 1 + (S_TI > s[:, None]).sum(1))
+        if SETTINGS.get("feature") == "none":
+            return np.rint(s).astype(np.int64), r.astype(np.int64), np.zeros(len(s), dtype=np.int64)
         if SETTINGS.get("feature") == "csls":
             with timer(f"{prefix}/neighbor_overlap"):
                 s_c = csls_from(s, S_IT, S_TI, K, exact=True)
@@ -1667,6 +1681,8 @@ def features(qI, qT, gI, gT, K, timer=_NULL, prefix="grade", exact=True):
         S_TI = qT @ gI.T
         r_i = 1 + (S_TI > s[:, None]).sum(1)
         r = np.maximum(r_t, r_i)
+    if SETTINGS.get("feature") == "none":
+        return s, r.astype(np.int64), np.zeros(len(s), dtype=np.int64)
     if SETTINGS.get("feature") == "csls":
         return csls_from(s, S_IT, S_TI, K, exact=False), r.astype(np.int64), np.zeros(len(s), dtype=np.int64)
     if SETTINGS.get("feature") == "ndcg":
@@ -1872,7 +1888,7 @@ class Validator:
             ok = (verify(pk_c, sig_c, hC) and C.e == epoch.e and C.hE == epoch.hE and C.phi == epoch.phi
                   and C.m > 0 and (not epoch.m_max or C.m <= epoch.m_max))
         if not ok:
-            return FAIL, -1, stats, None
+            return None, -1, stats, None
         with timer("verify/fetch_embeddings"):
             ids, hI, hT, qI, qT = storage.fetch_embeddings(key)
         if len(set(ids)) != len(ids):
@@ -1926,8 +1942,13 @@ class Validator:
         C = storage.staging[key].commitment
         if C.key in self.signed:
             return None
+        with timer("verify/check_parent"):
+            if not extends_head(C, *storage.head_info(key), epoch):
+                return None
         hC = C.digest()
         outcome, evidence, stats, data = self.verify_embeddings(storage, key, epoch, seed, timer)
+        if outcome is None:
+            return None
         D = self.grade(hC, outcome, evidence, data, epoch, timer)
         if self.behavior == "wrong" and D.outcome == PASS:
             D = Decision(D.hC, D.outcome, D.labels.copy(), D.scores.copy())
@@ -2442,6 +2463,12 @@ def make_committees(n, G, seed):
 SETTINGS = {"mode": "majority", "admit": "partial"}
 
 
+def feature_for(rule):
+    if rule in ("verivec", "no-overlap", "clipscore", "clipscore-fixed"):
+        return "none"
+    return {"ndcg": "ndcg", "weighted-overlap": "wovl", "csls": "csls"}.get(rule, "overlap")
+
+
 def vv_tolerance(n):
     return (n - 1) // 3 if SETTINGS["mode"] == "bft" else (n - 1) // 2
 
@@ -2551,6 +2578,7 @@ def publish(storage, key, decision, cert, epoch, timer, retract=()):
         return {"published": 0, "error": "version does not extend the certified head"}
     cref = certificate_digest(cert)
     storage.certificates[C.digest()] = cert
+    storage.commitments[C.digest()] = C
     storage.history.setdefault((C.c, C.b), []).append({"v": C.v, "hC": C.digest(), "cert": cref, "prev": C.prev})
     n_pub = 0
     if decision.outcome == FAIL and storage.ban_on_fail:
@@ -2572,6 +2600,13 @@ def publish(storage, key, decision, cert, epoch, timer, retract=()):
             if rid in storage.verified:
                 storage.verified[rid]["current"] = False
     return {"published": n_pub, "cert_ref": cref}
+
+
+def extends_head(C, prevC, cert, epoch):
+    if prevC is None:
+        return C.prev == b"" and C.v == 1
+    return (cert is not None and certificate_digest(cert) == C.prev and cert["hC"] == prevC.digest()
+            and prevC.c == C.c and prevC.b == C.b and C.v == prevC.v + 1 and check_certificate(cert, epoch))
 
 
 def check_history(storage, c, b, epoch):
@@ -3605,6 +3640,9 @@ class RemoteStorage:
         sb = self.staging[key]
         return sb.commitment, sb.signature, sb.contributor_pk
 
+    def head_info(self, key):
+        return getattr(self.staging[key], "head", (None, None))
+
     def request(self, key):
         if key not in self.emb and key not in self.requested and not self.node.a.staging_dir:
             self.requested.add(key)
@@ -3727,8 +3765,9 @@ class ValidatorNode:
         now = time.perf_counter()
         kind = m[0]
         if kind == "NEW":
-            _, key, C, sig_c, pk_c = m
-            self.storage.staging[key] = types.SimpleNamespace(commitment=C, signature=sig_c, contributor_pk=pk_c)
+            _, key, C, sig_c, pk_c, prevC, prev_cert = m
+            self.storage.staging[key] = types.SimpleNamespace(commitment=C, signature=sig_c, contributor_pk=pk_c,
+                                                              head=(prevC, prev_cert))
             inf = self._inf(key)
             if self.a.warmup and not key[1].startswith("warmup") and not getattr(self, "_warm_reset", False):
                 self._warm_reset = True
@@ -3831,7 +3870,11 @@ class ValidatorNode:
     def compute(self, key):
         inf = self.info[key]
         t0 = time.perf_counter()
-        D, hD, sig, stats = self.v.process(self.storage, key, self.epoch, inf["seed"], self.T)
+        res = self.v.process(self.storage, key, self.epoch, inf["seed"], self.T)
+        if res is None:
+            self.storage.done(key)
+            return
+        D, hD, sig, stats = res
         self._computed(key, D, hD, sig, stats, time.perf_counter() - t0)
 
     def _computed(self, key, D, hD, sig, stats, compute_s):
@@ -3877,7 +3920,10 @@ class ValidatorNode:
                     if isinstance(res, BaseException):
                         raise res
                     self.T.merge(Tw)
-                    self._computed(key, *res, dt)
+                    if res is None:
+                        self.storage.done(key)
+                    else:
+                        self._computed(key, *res, dt)
             if busy is None and self.work and self.behavior[self.j] != "crash":
                 key = self.work[0]
                 if key in self.storage.emb or self.a.staging_dir:
@@ -4181,8 +4227,9 @@ def storage_main(comm, a, epoch, info, roles, behavior, T):
             s = state[C.key]
             s.update(contrib_timer=ctimer, bad_out=bad_out, t_contrib=t_contrib)
             with T("storage/notify_validators"):
+                prevC, prev_cert = storage.head_info(C.key)
                 for jj in comms[s["committee"]]:
-                    comm.send(vranks[jj], ("NEW", C.key, C, sig, pk))
+                    comm.send(vranks[jj], ("NEW", C.key, C, sig, pk, prevC, prev_cert))
         elif m[0] == "PLAINT":
             _, key, t_plain = m
             if key in state:
@@ -4745,9 +4792,9 @@ def parse():
     g.add_argument("--min-reject-mismatched", type=float, default=0.0, metavar="R",
                    help="calibration constraint: choose thresholds with the best macro-F1 among those that "
                         "reject at least this share of the mismatched calibration anchors (e.g. 0.9)")
-    g.add_argument("--ban-on-fail", action="store_true",
-                   help="a contributor whose batch gets a FAIL certificate is banned: its later batches are "
-                        "refused (the certificate is the evidence). Models deterrence against falsification")
+    g.add_argument("--ban-on-fail", action=argparse.BooleanOptionalAction, default=True,
+                   help="suspend a contributor for the rest of the epoch after its first FAIL certificate "
+                        "(default, as in the paper; the certificate is the evidence). --no-ban-on-fail turns it off")
     g.add_argument("--max-batch", type=int, default=0,
                    help="largest batch (records) the epoch accepts; larger commitments fail (0: no limit)")
     g.add_argument("--sign-log", default=None, metavar="DIR",
@@ -4758,17 +4805,15 @@ def parse():
                         "down and capped at what a committee tolerates (fewer than half)")
     g.add_argument("--wrong-frac", type=float, default=0.0,
                    help="threads/mpi: this share of every machine's validators signs a wrong decision")
-    g.add_argument("--K", type=int, default=10, help="neighbors used for overlap")
+    g.add_argument("--K", type=int, default=10,
+                   help="neighbors for the ablation rules that use neighbor overlap (not used by verivec)")
     g.add_argument("--grade-rule", choices=["verivec", "verivec-overlap", "weighted-overlap", "ndcg", "csls", "combined", "combined-no-overlap", "combined-no-rank", "no-overlap", "no-rank", "clipscore", "clipscore-fixed"],
                    default="verivec",
-                   help="graded admission rule. verivec: similarity, partner rank and neighbor overlap. "
-                        "weighted-overlap: like verivec, but the neighbor overlap is weighted by position (nearest "
-                        "neighbors count most) and scaled to 0..1000; same work as verivec. "
-                        "ndcg: like verivec, but the third score is the rank consistency NDCG@K between cross-modal and "
-                        "intra-modal retrieval (as in RCR) instead of the neighbor-overlap count. "
-                        "Ablation: no-overlap (similarity and rank only), no-rank (similarity and overlap only). Baselines: clipscore (CLIP-score "
-                        "filtering, two thresholds tuned on the same anchors) and clipscore-fixed (keep a "
-                        "pair if its CLIP cosine >= 0.28, as for LAION-5B; no Partial class)")
+                   help="graded admission rule. verivec (default): similarity and partner rank against the "
+                        "gallery, as in the paper. Baselines: clipscore (similarity only, two thresholds tuned on "
+                        "the same anchors) and clipscore-fixed (keep a pair if its CLIP cosine >= 0.28, as for "
+                        "LAION-5B; no Partial class). The other rules are ablations used only by the ablation "
+                        "subcommand")
     g.add_argument("--eta", type=float, default=0.01, help="embedding tolerance: accept if cos >= 1 - eta")
     g.add_argument("--p-detect", type=float, default=0.01, help="wrong-embedding fraction to detect")
     g.add_argument("--delta", type=float, default=0.01, help="allowed miss probability")
@@ -4828,7 +4873,7 @@ def parse():
     a = ap.parse_args()
     set_io_threads(a.io_threads)
     SETTINGS["mode"] = a.quorum
-    SETTINGS["feature"] = {"ndcg": "ndcg", "weighted-overlap": "wovl", "csls": "csls"}.get(getattr(a, "grade_rule", "verivec"), "overlap")
+    SETTINGS["feature"] = feature_for(getattr(a, "grade_rule", "verivec"))
     SETTINGS["admit"] = a.admit
     a._inflight_auto = a.inflight is None
     if a.inflight is None:
@@ -4924,7 +4969,7 @@ def setup_epoch(a, split, enc, n, f, timer):
                 sh, pub = ts_deal(len(M), committee_quorums(len(M))[0], H(b"dealer", a.seed, epoch.e, ci))
                 for loc, j in enumerate(M):
                     seed_shares[j], epoch.seed_pub[j] = sh[loc], pub[loc]
-    info = {"thresholds": th, "anchor_macro_f1": f1, "integer_scoring_exact": exact, "k_sample": k,
+    info = {"grade_rule": getattr(a, "grade_rule", "verivec"), "thresholds": th, "anchor_macro_f1": f1, "integer_scoring_exact": exact, "k_sample": k,
             "anchor_floats": (axI, axT), "gallery_floats": (gxI, gxT), "anchor_labels": y,
             "seed_shares": seed_shares}
     return epoch, info
@@ -4934,8 +4979,7 @@ def float_grade(info, xI, xT, K):
     gxI, gxT = info["gallery_floats"]
     axI, axT = info["anchor_floats"]
     s, r, b = features(axI, axT, gxI, gxT, K, NullTimer(), "x", exact=False)
-    th, _ = calibrate(s, r, b, info["anchor_labels"], K, len(gxI),
-                      {"ndcg": "ndcg", "wovl": "weighted-overlap", "csls": "csls"}.get(SETTINGS.get("feature"), "verivec"))
+    th, _ = calibrate(s, r, b, info["anchor_labels"], K, len(gxI), info.get("grade_rule", "verivec"))
     s, r, b = features(xI, xT, gxI, gxT, K, NullTimer(), "x", exact=False)
     return classify(s, r, b, th)[0]
 
@@ -5089,6 +5133,9 @@ def run_simulation(a):
         if a.count_contributor_encoding:
             t_unverified += t_encode + Tc.sec.get("commit/load_raw", 0.0)
         key = C.key
+        if key not in storage.staging:
+            print(f"  batch {bname} v{version}: refused by storage (contributor {c.name} is suspended)")
+            return C, None
         hC = C.digest()
 
         shares = {}
@@ -5267,6 +5314,12 @@ def run_simulation(a):
     history_ok = None
     if a.demo_update and first is not None:
 
+        bi, pairs, c, Cb, cert = first
+        drop = [p.rid for p in pairs[:10]]
+        if c.name in storage.banned:
+            print(f"\nVersion update skipped: contributor {c.name} is suspended after a FAIL certificate")
+            first = None
+    if a.demo_update and first is not None:
         bi, pairs, c, Cb, cert = first
         drop = [p.rid for p in pairs[:10]]
         print(f"\nVersion update: contributor {c.name} retracts {len(drop)} records from batch b{bi}")
@@ -5615,7 +5668,7 @@ def ablation_main(argv):
         y_anchor = np.array([p.label for p in split.anchors])
         y_true = np.array([p.label for p in split.records])
         for rule in rules:
-            SETTINGS["feature"] = {"ndcg": "ndcg", "weighted-overlap": "wovl", "csls": "csls"}.get(rule, "overlap")
+            SETTINGS["feature"] = feature_for(rule)
             s, r, b = grade_features(aI, aT, gI, gT, a.K)
             th, f1_anchor = calibrate(s, r, b, y_anchor, a.K, len(split.gallery), rule,
                                       min_reject=getattr(a, "min_reject_mismatched", 0.0))
@@ -5633,7 +5686,7 @@ def ablation_main(argv):
                 for k in ("precision", "recall", "f1"):
                     row[f"{cname}_{k}"] = round(float(v[k]), 4)
             rows.append(row)
-        SETTINGS["feature"] = "overlap"
+        SETTINGS["feature"] = feature_for(a.grade_rule)
         print(f"\n  noise {rho}: per-class precision / recall / F1")
         print(f"  {'rule':17s} {'Mismatched':>18s} {'Partial':>18s} {'Matched':>18s} {'macro-F1':>9s} {'acc':>6s}")
         for row in rows:

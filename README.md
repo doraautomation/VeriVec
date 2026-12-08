@@ -8,16 +8,19 @@ Each submitted batch goes through:
 
 1. **Submission**: the contributor encodes and quantizes every pair (CLIP ViT-B/32,
    int8), builds a Merkle tree, and signs a batch commitment.
-2. **Embedding verification**: validators draw the same random sample of `k` records
-   (threshold-signature seed), re-encode it, and check it against the committed
+2. **Sampled embedding authenticity**: validators draw the same random sample of `k`
+   records (threshold-signature seed), re-encode it, and check it against the committed
    embeddings within tolerance `eta`.
 3. **Graded admission**: every validator grades every pair as Rejected, Partial, or
    Matched from its similarity and its partner rank against an agreed gallery, using
-   exact integer arithmetic.
-4. **Agreement**: each validator signs its decision once; a majority of matching
-   signatures in the committee forms a certificate.
+   exact integer arithmetic (two matrix products with the gallery and a rank count).
+4. **Agreement**: a validator discards a commitment that is malformed or does not extend
+   the contributor's certified head; otherwise it signs its decision once, and a
+   majority of matching signatures in the committee forms a certificate.
 5. **Promotion**: Partial and Matched records move to the verified store with their
-   score, Merkle path, and certificate.
+   score, Merkle path, and certificate. A contributor is suspended for the rest of the
+   epoch after its first Fail certificate, and a batch with both a Pass and a Fail
+   certificate is withdrawn.
 
 ---
 
@@ -117,7 +120,7 @@ Useful options of the main run:
 | `--p-detect`, `--delta` | set the sample size `k` (the defaults give `k = 459`) |
 | `--admit partial` / `matched` | publish Partial and Matched pairs (default) or Matched only |
 | `--min-reject-mismatched R` | calibrate so that at least share `R` of mismatched anchors are rejected |
-| `--ban-on-fail` | suspend a contributor after its first Fail certificate |
+| `--no-ban-on-fail` | do not suspend a contributor after its first Fail certificate (suspension is on by default) |
 | `--falsify-batches`, `--falsify-rate`, `--falsify-mode random` | replace embeddings with random vectors to test detection |
 
 Run `python verivec.py --help` for every option.
